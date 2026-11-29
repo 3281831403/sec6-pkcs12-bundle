@@ -20,6 +20,9 @@ _BAG_TYPES = {
     "1.2.840.113549.1.12.10.1.6": "safeContentsBag",
 }
 
+_MAX_NESTING_DEPTH = 4
+_MAX_ITERATIONS = 100000
+
 
 def _take(data, offset, count):
     end = offset + count
@@ -86,16 +89,10 @@ def _int_body(body):
 def _oid_body(body):
     if not body:
         raise ValueError("invalid OID")
-    first = body[0]
-    if first < 40:
-        arcs = [0, first]
-    elif first < 80:
-        arcs = [1, first - 40]
-    else:
-        arcs = [2, first - 80]
+    subids = []
     value = 0
     open_arc = False
-    for octet in body[1:]:
+    for octet in body:
         if not open_arc:
             if octet == 0x80:
                 raise ValueError("non-minimal OID arc")
@@ -103,11 +100,19 @@ def _oid_body(body):
         value = (value << 7) | (octet & 0x7F)
         if octet & 0x80:
             continue
-        arcs.append(value)
+        subids.append(value)
         value = 0
         open_arc = False
-    if open_arc:
+    if open_arc or not subids:
         raise ValueError("truncated OID")
+    first = subids[0]
+    if first < 40:
+        arcs = [0, first]
+    elif first < 80:
+        arcs = [1, first - 40]
+    else:
+        arcs = [2, first - 80]
+    arcs.extend(subids[1:])
     return ".".join(str(arc) for arc in arcs)
 
 
@@ -143,6 +148,8 @@ def derive_mac_key(password, salt, iterations):
         raise ValueError("invalid salt")
     if not isinstance(iterations, int) or isinstance(iterations, bool):
         raise ValueError("invalid iteration count")
+    if iterations < 1 or iterations > _MAX_ITERATIONS:
+        raise ValueError("invalid iteration count")
     encoded = password.encode("utf-16-be") + b"\x00\x00"
     return _pkcs12_kdf(encoded, bytes(salt), iterations, 32)
 
@@ -153,13 +160,16 @@ def _content_info(body, expected_oid):
         raise ValueError("invalid ContentInfo")
     if fields[0][0] != 0x06 or fields[1][0] != 0xA0:
         raise ValueError("invalid ContentInfo")
-    oid = _oid_body(fields[0][1])
+    if _oid_body(fields[0][1]) != expected_oid:
+        raise ValueError("unexpected content type")
     tag, value, end = _head(fields[1][1], 0)
     if tag != 0x04:
         raise ValueError("invalid content")
+    if end != len(fields[1][1]):
+        raise ValueError("invalid content")
     if not value:
         raise ValueError("empty content")
-    return value, fields[1][1]
+    return value
 
 
 def _attributes(body):
@@ -173,6 +183,8 @@ def _attributes(body):
         if fields[0][0] != 0x06 or fields[1][0] != 0x31:
             raise ValueError("invalid attribute")
         oid = _oid_body(fields[0][1])
+        if oid in attributes:
+            raise ValueError("duplicate attribute")
         values = _items(fields[1][1])
         if len(values) != 1:
             raise ValueError("invalid attribute values")
@@ -192,14 +204,25 @@ def _cert_bag(value_body):
     return data
 
 
+def _friendly_name(value_tag, value_body):
+    if value_tag != 0x1E:
+        raise ValueError("invalid friendly name")
+    try:
+        return value_body.decode("utf-16-be")
+    except UnicodeDecodeError:
+        raise ValueError("invalid friendly name") from None
+
+
 def _safe_bag(data, depth):
     fields = _items(data)
-    if len(fields) < 2 or len(fields) > 3:
+    if len(fields) not in (2, 3):
         raise ValueError("invalid SafeBag")
     if fields[0][0] != 0x06 or fields[1][0] != 0xA0:
         raise ValueError("invalid SafeBag")
     oid = _oid_body(fields[0][1])
-    kind = _BAG_TYPES.get(oid, "unknown")
+    kind = _BAG_TYPES.get(oid)
+    if kind is None:
+        raise ValueError("unsupported bag type")
     inner = fields[1][1]
     if not inner:
         raise ValueError("empty bag value")
@@ -214,10 +237,7 @@ def _safe_bag(data, depth):
             raise ValueError("invalid bag attributes")
         attributes = _attributes(fields[2][1])
         if _FRIENDLY_NAME_OID in attributes:
-            value_tag, value_body = attributes[_FRIENDLY_NAME_OID]
-            if value_tag != 0x1E:
-                raise ValueError("invalid friendly name")
-            friendly = value_body.decode("utf-8")
+            friendly = _friendly_name(*attributes[_FRIENDLY_NAME_OID])
         if _LOCAL_KEY_ID_OID in attributes:
             value_tag, value_body = attributes[_LOCAL_KEY_ID_OID]
             if value_tag != 0x04:
@@ -235,17 +255,19 @@ def _safe_bag(data, depth):
         if tag != 0x30:
             raise ValueError("invalid key bag")
     elif kind == "certBag":
+        if tag != 0x30:
+            raise ValueError("invalid cert bag")
         result["certificate"] = _cert_bag(body)
     elif kind == "safeContentsBag":
         if tag != 0x30:
             raise ValueError("invalid safe contents bag")
         result["children"] = _safe_contents(inner, depth + 1)
-    elif kind == "pkcs8ShroudedKeyBag":
-        raise ValueError("encrypted bags are not supported")
     return result
 
 
 def _safe_contents(data, depth):
+    if depth > _MAX_NESTING_DEPTH:
+        raise ValueError("safe contents nested too deeply")
     body = _only(data, 0x30)
     bags = []
     for tag, value in _items(body):
@@ -284,14 +306,15 @@ def _mac_data(body, password, auth_safe):
         if fields[2][0] != 0x02:
             raise ValueError("invalid iteration count")
         iterations = _int_body(fields[2][1])
-    iterations = max(1, iterations)
-    if iterations > 100000:
+    if iterations < 1 or iterations > _MAX_ITERATIONS:
         raise ValueError("invalid iteration count")
     expected = hmac.new(
         derive_mac_key(password, salt, iterations),
         auth_safe,
         hashlib.sha256,
     ).digest()
+    if not hmac.compare_digest(expected, digest):
+        raise ValueError("MAC verification failed")
     return {"verified": True, "iterations": iterations, "salt": salt}
 
 
@@ -305,30 +328,30 @@ def parse_pfx(der, password=""):
     tag, body, end = _head(data, 0)
     if tag != 0x30:
         raise ValueError("invalid PFX")
+    if end != len(data):
+        raise ValueError("trailing DER")
     fields = _items(body)
-    if len(fields) < 2:
+    if len(fields) not in (2, 3):
         raise ValueError("invalid PFX")
     if fields[0][0] != 0x02:
         raise ValueError("invalid PFX version")
     version = _int_body(fields[0][1])
-    if version not in (1, 2, 3):
+    if version != 3:
         raise ValueError("unsupported PFX version")
     if fields[1][0] != 0x30:
         raise ValueError("invalid authSafe")
-    auth_safe, _ = _content_info(fields[1][1], _DATA_OID)
+    auth_safe = _content_info(fields[1][1], _DATA_OID)
     mac = None
     if len(fields) == 3:
         if fields[2][0] != 0x30:
             raise ValueError("invalid MacData")
         mac = _mac_data(fields[2][1], password, auth_safe)
-    elif len(fields) > 3:
-        raise ValueError("invalid PFX")
     bags = []
     authenticated = _only(auth_safe, 0x30)
     for tag, value in _items(authenticated):
         if tag != 0x30:
             raise ValueError("invalid AuthenticatedSafe")
-        contents, _ = _content_info(value, _DATA_OID)
+        contents = _content_info(value, _DATA_OID)
         bags.extend(_safe_contents(contents, 0))
     return {
         "version": version,
