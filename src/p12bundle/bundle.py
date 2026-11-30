@@ -154,8 +154,10 @@ def _content_info(body, expected_oid):
     if fields[0][0] != 0x06 or fields[1][0] != 0xA0:
         raise ValueError("invalid ContentInfo")
     oid = _oid_body(fields[0][1])
+    if oid != expected_oid:
+        raise ValueError("unsupported content type")
     tag, value, end = _head(fields[1][1], 0)
-    if tag != 0x04:
+    if tag != 0x04 or end != len(fields[1][1]):
         raise ValueError("invalid content")
     if not value:
         raise ValueError("empty content")
@@ -173,6 +175,8 @@ def _attributes(body):
         if fields[0][0] != 0x06 or fields[1][0] != 0x31:
             raise ValueError("invalid attribute")
         oid = _oid_body(fields[0][1])
+        if oid in attributes:
+            raise ValueError("duplicate attribute")
         values = _items(fields[1][1])
         if len(values) != 1:
             raise ValueError("invalid attribute values")
@@ -199,7 +203,9 @@ def _safe_bag(data, depth):
     if fields[0][0] != 0x06 or fields[1][0] != 0xA0:
         raise ValueError("invalid SafeBag")
     oid = _oid_body(fields[0][1])
-    kind = _BAG_TYPES.get(oid, "unknown")
+    kind = _BAG_TYPES.get(oid)
+    if kind is None:
+        raise ValueError("unsupported bag type")
     inner = fields[1][1]
     if not inner:
         raise ValueError("empty bag value")
@@ -217,7 +223,7 @@ def _safe_bag(data, depth):
             value_tag, value_body = attributes[_FRIENDLY_NAME_OID]
             if value_tag != 0x1E:
                 raise ValueError("invalid friendly name")
-            friendly = value_body.decode("utf-8")
+            friendly = value_body.decode("utf-16-be")
         if _LOCAL_KEY_ID_OID in attributes:
             value_tag, value_body = attributes[_LOCAL_KEY_ID_OID]
             if value_tag != 0x04:
@@ -246,6 +252,8 @@ def _safe_bag(data, depth):
 
 
 def _safe_contents(data, depth):
+    if depth > 4:
+        raise ValueError("safe contents nesting too deep")
     body = _only(data, 0x30)
     bags = []
     for tag, value in _items(body):
@@ -284,14 +292,15 @@ def _mac_data(body, password, auth_safe):
         if fields[2][0] != 0x02:
             raise ValueError("invalid iteration count")
         iterations = _int_body(fields[2][1])
-    iterations = max(1, iterations)
-    if iterations > 100000:
+    if iterations < 1 or iterations > 100000:
         raise ValueError("invalid iteration count")
     expected = hmac.new(
         derive_mac_key(password, salt, iterations),
         auth_safe,
         hashlib.sha256,
     ).digest()
+    if not hmac.compare_digest(digest, expected):
+        raise ValueError("MAC verification failed")
     return {"verified": True, "iterations": iterations, "salt": salt}
 
 
@@ -305,13 +314,15 @@ def parse_pfx(der, password=""):
     tag, body, end = _head(data, 0)
     if tag != 0x30:
         raise ValueError("invalid PFX")
+    if end != len(data):
+        raise ValueError("trailing PFX data")
     fields = _items(body)
     if len(fields) < 2:
         raise ValueError("invalid PFX")
     if fields[0][0] != 0x02:
         raise ValueError("invalid PFX version")
     version = _int_body(fields[0][1])
-    if version not in (1, 2, 3):
+    if version != 3:
         raise ValueError("unsupported PFX version")
     if fields[1][0] != 0x30:
         raise ValueError("invalid authSafe")
